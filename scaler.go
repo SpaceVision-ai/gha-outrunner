@@ -31,8 +31,9 @@ type Scaler struct {
 	runner      *RunnerConfig
 	provisioner Provisioner
 
-	mu      sync.Mutex
-	runners map[string]*RunnerState
+	mu        sync.Mutex
+	runners   map[string]*RunnerState
+	requested int // latest desired count from GitHub
 
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc
@@ -61,16 +62,25 @@ func (s *Scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	target := min(s.maxRunners, count)
-	current := len(s.runners)
-
+	s.requested = count
 	s.logger.Debug("Desired runner count",
 		slog.Int("requested", count),
-		slog.Int("target", target),
-		slog.Int("current", current),
+		slog.Int("target", min(s.maxRunners, count)),
+		slog.Int("current", s.activeRunners()),
 	)
 
-	for range target - current {
+	err := s.scale(ctx)
+	return s.activeRunners(), err
+}
+
+// scale spawns runners until the active ones meet the requested count, but
+// never past maxRunners live instances: a Stopping runner frees its job slot
+// yet still holds its container or VM until removed. Caller must hold s.mu.
+func (s *Scaler) scale(ctx context.Context) error {
+	need := min(s.maxRunners, s.requested) - s.activeRunners()
+	room := s.maxRunners - len(s.runners)
+
+	for range min(need, room) {
 		name := fmt.Sprintf("%s-%s", s.namePrefix, uuid.NewString()[:8])
 
 		jit, err := s.client.GenerateJitRunnerConfig(ctx,
@@ -78,7 +88,7 @@ func (s *Scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 			s.scaleSetID,
 		)
 		if err != nil {
-			return len(s.runners), fmt.Errorf("generate JIT config: %w", err)
+			return fmt.Errorf("generate JIT config: %w", err)
 		}
 
 		state := &RunnerState{
@@ -105,13 +115,25 @@ func (s *Scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 		go s.runRunnerLifecycle(state, req)
 	}
 
-	return len(s.runners), nil
+	return nil
+}
+
+// activeRunners counts runners that can still take or are running a job.
+// Caller must hold s.mu.
+func (s *Scaler) activeRunners() int {
+	n := 0
+	for _, state := range s.runners {
+		if state.Phase != RunnerStopping {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Scaler) HandleJobStarted(ctx context.Context, jobInfo *scaleset.JobStarted) error {
 	s.mu.Lock()
 	state, exists := s.runners[jobInfo.RunnerName]
-	if exists {
+	if exists && state.Phase != RunnerStopping {
 		state.Phase = RunnerRunning
 	}
 	s.mu.Unlock()
@@ -131,6 +153,13 @@ func (s *Scaler) HandleJobCompleted(ctx context.Context, jobInfo *scaleset.JobCo
 
 	s.mu.Lock()
 	state, exists := s.runners[jobInfo.RunnerName]
+	if exists && state.Phase != RunnerStopping {
+		state.Phase = RunnerStopping
+		// The finished job no longer counts as assigned. Without this, a runner
+		// removed before the next desired count would be refilled from a stale
+		// one. Only the first completion counts, so duplicates cannot under-spawn.
+		s.requested = max(s.requested-1, 0)
+	}
 	s.mu.Unlock()
 
 	if exists {
@@ -191,7 +220,6 @@ func (s *Scaler) Runners() []RunnerSnapshot {
 // deregistration, and map cleanup.
 func (s *Scaler) runRunnerLifecycle(state *RunnerState, req *RunnerRequest) {
 	defer s.wg.Done()
-	defer s.removeRunner(state.Name)
 
 	name := state.Name
 
@@ -202,16 +230,22 @@ func (s *Scaler) runRunnerLifecycle(state *RunnerState, req *RunnerRequest) {
 			slog.String("error", err.Error()),
 		)
 		s.deregisterRunner(name, state.RunnerID)
+		// No refill: retrying a failing provisioner here would loop.
+		s.removeRunner(name, false)
 		return
 	}
 
 	s.mu.Lock()
-	if state.Phase == RunnerRunning {
-		// HandleJobStarted arrived during provisioning
-		s.logger.Info("Runner provisioned (job already assigned)", slog.String("name", name))
-	} else {
+	switch state.Phase {
+	case RunnerProvisioning:
 		state.Phase = RunnerIdle
 		s.logger.Info("Runner provisioned", slog.String("name", name))
+	case RunnerRunning:
+		// HandleJobStarted arrived during provisioning
+		s.logger.Info("Runner provisioned (job already assigned)", slog.String("name", name))
+	default:
+		// HandleJobCompleted arrived during provisioning; stays Stopping
+		s.logger.Info("Runner provisioned (job already completed)", slog.String("name", name))
 	}
 	state.StartedAt = time.Now()
 	s.mu.Unlock()
@@ -241,12 +275,30 @@ func (s *Scaler) runRunnerLifecycle(state *RunnerState, req *RunnerRequest) {
 
 	// 4. Deregister from GitHub
 	s.deregisterRunner(name, state.RunnerID)
+
+	s.removeRunner(name, true)
 }
 
-func (s *Scaler) removeRunner(name string) {
+// removeRunner frees the runner's instance slot and, when refill is set and
+// the scaler is not shutting down, spawns any runner that was waiting for it.
+// Must run before the lifecycle's wg.Done so a spawn cannot race Shutdown.
+func (s *Scaler) removeRunner(name string, refill bool) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	delete(s.runners, name)
-	s.mu.Unlock()
+
+	// Shutdown may cancel lifecycleCtx after this check, while scale waits on
+	// GenerateJitRunnerConfig. That is harmless: the new runner's Start fails on
+	// the canceled context and it is deregistered without refill, and
+	// Shutdown's wg.Wait already covers this goroutine.
+	if !refill || s.lifecycleCtx.Err() != nil {
+		return
+	}
+	if err := s.scale(s.lifecycleCtx); err != nil {
+		s.logger.Error("Failed to refill runner slot",
+			slog.String("error", err.Error()),
+		)
+	}
 }
 
 func (s *Scaler) deregisterRunner(name string, runnerID int) {

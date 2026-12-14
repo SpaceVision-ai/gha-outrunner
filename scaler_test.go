@@ -56,6 +56,7 @@ type mockProvisioner struct {
 	stopped  []string
 	startErr error
 	startCh  chan struct{} // if set, Start blocks until closed
+	stopCh   chan struct{} // if set, Stop blocks until closed
 }
 
 func newMockProvisioner() *mockProvisioner {
@@ -79,7 +80,14 @@ func (m *mockProvisioner) Start(ctx context.Context, req *RunnerRequest) error {
 	return nil
 }
 
-func (m *mockProvisioner) Stop(_ context.Context, name string) error {
+func (m *mockProvisioner) Stop(ctx context.Context, name string) error {
+	if m.stopCh != nil {
+		select {
+		case <-m.stopCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	m.mu.Lock()
 	m.stopped = append(m.stopped, name)
 	m.mu.Unlock()
@@ -87,6 +95,12 @@ func (m *mockProvisioner) Stop(_ context.Context, name string) error {
 }
 
 func (m *mockProvisioner) Close() error { return nil }
+
+func (m *mockProvisioner) startedCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.started)
+}
 
 func (m *mockProvisioner) stoppedNames() []string {
 	m.mu.Lock()
@@ -577,4 +591,224 @@ func TestRunnerNamePrefix(t *testing.T) {
 	}
 
 	s.Shutdown(context.Background())
+}
+
+// waitFor polls cond until it holds or the deadline passes.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func phaseCounts(s *Scaler) (active, stopping int) {
+	for _, r := range s.Runners() {
+		if r.Phase == RunnerStopping {
+			stopping++
+		} else {
+			active++
+		}
+	}
+	return active, stopping
+}
+
+// A runner whose job completed must free its slot immediately, even while
+// its Stop is still in progress, so the next desired count refills it.
+func TestCompletedRunnerSlotRefilledImmediately(t *testing.T) {
+	client := newMockClient()
+	prov := newMockProvisioner()
+	prov.stopCh = make(chan struct{})
+	s := newTestScaler(client, prov)
+	defer s.Shutdown(context.Background())
+	defer close(prov.stopCh)
+
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 2)
+	waitFor(t, "2 runners provisioned", func() bool { return prov.startedCount() == 2 })
+
+	name := s.Runners()[0].Name
+	_ = s.HandleJobStarted(context.Background(), &scaleset.JobStarted{RunnerName: name})
+	_ = s.HandleJobCompleted(context.Background(), &scaleset.JobCompleted{RunnerName: name, Result: "succeeded"})
+
+	// Same listener message: desired count still 2 (one job remains, one new queued).
+	count, err := s.HandleDesiredRunnerCount(context.Background(), 2)
+	if err != nil {
+		t.Fatalf("HandleDesiredRunnerCount: %v", err)
+	}
+	if count != 2 {
+		t.Errorf("expected count 2, got %d", count)
+	}
+
+	waitFor(t, "replacement runner provisioned", func() bool { return prov.startedCount() == 3 })
+	active, stopping := phaseCounts(s)
+	if active != 2 || stopping != 1 {
+		t.Errorf("expected 2 active + 1 stopping, got %d active + %d stopping", active, stopping)
+	}
+}
+
+// A job that completes while its runner is still provisioning frees the slot
+// right away.
+func TestJobCompletedDuringProvisioningFreesSlot(t *testing.T) {
+	client := newMockClient()
+	prov := newMockProvisioner()
+	prov.startCh = make(chan struct{})
+	prov.stopCh = make(chan struct{})
+	s := newTestScaler(client, prov)
+	defer s.Shutdown(context.Background())
+	defer close(prov.stopCh)
+
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 1)
+	name := s.Runners()[0].Name
+	_ = s.HandleJobCompleted(context.Background(), &scaleset.JobCompleted{RunnerName: name, Result: "succeeded"})
+
+	count, _ := s.HandleDesiredRunnerCount(context.Background(), 1)
+	if count != 1 {
+		t.Errorf("expected count 1, got %d", count)
+	}
+	if len(s.Runners()) != 2 {
+		t.Fatalf("expected replacement runner spawned, got %d runners", len(s.Runners()))
+	}
+
+	close(prov.startCh)
+	waitFor(t, "both runners provisioned", func() bool { return prov.startedCount() == 2 })
+
+	// The completed runner is still Stopping (Stop blocks); another desired
+	// count must not spawn a third runner.
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 1)
+	active, stopping := phaseCounts(s)
+	if active != 1 || stopping != 1 {
+		t.Errorf("expected 1 active + 1 stopping, got %d active + %d stopping", active, stopping)
+	}
+}
+
+// With maxRunners=1, a completed runner whose instance is still stopping must
+// keep its slot until removed; the replacement starts as soon as it is gone,
+// without another desired-count message.
+func TestReplacementWaitsForStoppedInstanceAtMaxRunners(t *testing.T) {
+	client := newMockClient()
+	prov := newMockProvisioner()
+	prov.stopCh = make(chan struct{})
+	s := NewScaler(noopLogger(), client, 1, 1, "test",
+		&RunnerConfig{Docker: &DockerImage{Image: "test:latest"}}, prov)
+	releaseStop := sync.OnceFunc(func() { close(prov.stopCh) })
+	defer s.Shutdown(context.Background())
+	defer releaseStop()
+
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 1)
+	waitFor(t, "runner provisioned", func() bool { return prov.startedCount() == 1 })
+
+	name := s.Runners()[0].Name
+	_ = s.HandleJobStarted(context.Background(), &scaleset.JobStarted{RunnerName: name})
+	_ = s.HandleJobCompleted(context.Background(), &scaleset.JobCompleted{RunnerName: name, Result: "succeeded"})
+
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 1)
+	time.Sleep(50 * time.Millisecond)
+	if got := prov.startedCount(); got != 1 {
+		t.Fatalf("expected no replacement while instance is stopping, got %d starts", got)
+	}
+	if got := len(s.Runners()); got != 1 {
+		t.Fatalf("expected 1 live runner, got %d", got)
+	}
+
+	releaseStop()
+	waitFor(t, "replacement provisioned", func() bool { return prov.startedCount() == 2 })
+	waitFor(t, "only the replacement remains", func() bool {
+		r := s.Runners()
+		return len(r) == 1 && r[0].Name != name
+	})
+}
+
+// A JobStarted that arrives after JobCompleted must not revive the runner.
+func TestJobStartedAfterCompletedStaysStopping(t *testing.T) {
+	client := newMockClient()
+	prov := newMockProvisioner()
+	prov.stopCh = make(chan struct{})
+	s := newTestScaler(client, prov)
+	defer s.Shutdown(context.Background())
+	defer close(prov.stopCh)
+
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 1)
+	waitFor(t, "runner provisioned", func() bool { return prov.startedCount() == 1 })
+
+	name := s.Runners()[0].Name
+	_ = s.HandleJobCompleted(context.Background(), &scaleset.JobCompleted{RunnerName: name, Result: "succeeded"})
+	_ = s.HandleJobStarted(context.Background(), &scaleset.JobStarted{RunnerName: name})
+
+	for _, r := range s.Runners() {
+		if r.Name == name && r.Phase != RunnerStopping {
+			t.Fatalf("expected %s to stay Stopping, got %v", name, r.Phase)
+		}
+	}
+
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 1)
+	waitFor(t, "replacement provisioned", func() bool { return prov.startedCount() == 2 })
+}
+
+// Runners removed during Shutdown must not be replaced.
+func TestNoRefillAfterShutdown(t *testing.T) {
+	client := newMockClient()
+	prov := newMockProvisioner()
+	s := newTestScaler(client, prov)
+
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 2)
+	waitFor(t, "runners provisioned", func() bool { return prov.startedCount() == 2 })
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	s.Shutdown(ctx)
+	time.Sleep(50 * time.Millisecond)
+
+	if got := prov.startedCount(); got != 2 {
+		t.Errorf("expected no starts after shutdown, got %d total", got)
+	}
+	if got := len(s.Runners()); got != 0 {
+		t.Errorf("expected no runners after shutdown, got %d", got)
+	}
+}
+
+// A runner that fails to provision must not be retried in a loop; the next
+// desired-count message decides whether to try again.
+func TestProvisioningFailureNotRetriedOnRemoval(t *testing.T) {
+	client := newMockClient()
+	prov := newMockProvisioner()
+	prov.startErr = errors.New("boom")
+	s := newTestScaler(client, prov)
+	defer s.Shutdown(context.Background())
+
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 1)
+	waitFor(t, "failed runner removed", func() bool { return len(s.Runners()) == 0 })
+	time.Sleep(50 * time.Millisecond)
+
+	if got := client.removeCount.Load(); got != 1 {
+		t.Errorf("expected 1 provisioning attempt, got %d", got)
+	}
+}
+
+// A duplicated JobCompleted must not lower the remembered demand twice, or the
+// refill on removal under-spawns until the next GitHub message.
+func TestDuplicateJobCompletedDoesNotUnderRefill(t *testing.T) {
+	client := newMockClient()
+	prov := newMockProvisioner()
+	prov.stopCh = make(chan struct{})
+	s := NewScaler(noopLogger(), client, 1, 2, "test",
+		&RunnerConfig{Docker: &DockerImage{Image: "test:latest"}}, prov)
+	releaseStop := sync.OnceFunc(func() { close(prov.stopCh) })
+	defer s.Shutdown(context.Background())
+	defer releaseStop()
+
+	// Three jobs assigned, two slots: both runners start.
+	_, _ = s.HandleDesiredRunnerCount(context.Background(), 3)
+	waitFor(t, "two runners provisioned", func() bool { return prov.startedCount() == 2 })
+
+	name := s.Runners()[0].Name
+	done := &scaleset.JobCompleted{RunnerName: name, Result: "succeeded"}
+	_ = s.HandleJobCompleted(context.Background(), done)
+	_ = s.HandleJobCompleted(context.Background(), done) // duplicate
+
+	// Two jobs still assigned, one active runner: removal must refill one.
+	releaseStop()
+	waitFor(t, "replacement provisioned", func() bool { return prov.startedCount() == 3 })
 }
