@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,6 +33,7 @@ var cfg struct {
 	Token      string
 	MaxRunners int
 	ConfigFile string
+	LogLevel   string
 }
 
 var rootCmd = &cobra.Command{
@@ -60,6 +62,31 @@ func init() {
 	f.StringVar(&cfg.Token, "token", "", "GitHub PAT (overrides GITHUB_TOKEN env var and config)")
 	f.IntVar(&cfg.MaxRunners, "max-runners", 2, "Default max concurrent runners per scale set")
 	f.StringVar(&cfg.ConfigFile, "config", "/etc/outrunner/config.yml", "Config file path (YAML)")
+	f.StringVar(&cfg.LogLevel, "log-level", "info", "Log level: debug, info, warn, error")
+}
+
+// parseLogLevel accepts debug, info, warn or error (case-insensitive).
+func parseLogLevel(s string) (slog.Level, error) {
+	switch strings.ToLower(s) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	}
+	return 0, fmt.Errorf("invalid log level %q: want debug, info, warn or error", s)
+}
+
+// listenerLogLevel keeps the scaleset listener at WARN or quieter unless
+// debug logging is requested, since it is chatty at INFO.
+func listenerLogLevel(level slog.Level) slog.Level {
+	if level <= slog.LevelDebug {
+		return level
+	}
+	return max(level, slog.LevelWarn)
 }
 
 func main() {
@@ -69,8 +96,12 @@ func main() {
 }
 
 func run(ctx context.Context) error {
-	logger := slog.New(outrunner.NewSimpleHandler(os.Stdout, slog.LevelInfo))
-	listenerLogger := slog.New(outrunner.NewSimpleHandler(os.Stdout, slog.LevelWarn))
+	level, err := parseLogLevel(cfg.LogLevel)
+	if err != nil {
+		return err
+	}
+	logger := slog.New(outrunner.NewSimpleHandler(os.Stdout, level))
+	listenerLogger := slog.New(outrunner.NewSimpleHandler(os.Stdout, listenerLogLevel(level)))
 	log.SetOutput(io.Discard)
 
 	config, err := outrunner.LoadConfig(cfg.ConfigFile)
