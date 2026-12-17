@@ -59,7 +59,7 @@ routes jobs to the correct scale set based on labels.`,
 func init() {
 	f := rootCmd.Flags()
 	f.StringVar(&cfg.URL, "url", "", "Repository or org URL (overrides config file)")
-	f.StringVar(&cfg.Token, "token", "", "GitHub PAT (overrides GITHUB_TOKEN env var and config)")
+	f.StringVar(&cfg.Token, "token", "", "GitHub PAT (overrides GITHUB_TOKEN env var and config token_file/github_app)")
 	f.IntVar(&cfg.MaxRunners, "max-runners", 2, "Default max concurrent runners per scale set")
 	f.StringVar(&cfg.ConfigFile, "config", "/etc/outrunner/config.yml", "Config file path (YAML)")
 	f.StringVar(&cfg.LogLevel, "log-level", "info", "Log level: debug, info, warn, error")
@@ -110,8 +110,8 @@ func run(ctx context.Context) error {
 	}
 	logger.Info("Loaded config", slog.Int("runners", len(config.Runners)))
 
-	// Resolve (url, token) per runner and deduplicate clients.
-	type clientKey struct{ url, token string }
+	// Resolve (url, credential) per runner and deduplicate clients.
+	type clientKey struct{ url, cred string }
 	clients := make(map[clientKey]*scaleset.Client)
 
 	type resolvedRunner struct {
@@ -134,7 +134,7 @@ func run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("runner %s: %w", name, err)
 		}
-		token, err := outrunner.ResolveRunnerToken(cfg.Token, config, &runner)
+		auth, err := outrunner.ResolveRunnerAuth(cfg.Token, config, &runner)
 		if err != nil {
 			return fmt.Errorf("runner %s: %w", name, err)
 		}
@@ -144,17 +144,17 @@ func run(ctx context.Context) error {
 			maxRunners = cfg.MaxRunners
 		}
 
-		key := clientKey{url: url, token: token}
+		key := clientKey{url: url, cred: auth.Token}
+		if auth.App != nil {
+			key.cred = fmt.Sprintf("app:%s:%d", auth.App.ClientID, auth.App.InstallationID)
+		}
 		if _, ok := clients[key]; !ok {
-			c, err := scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
-				GitHubConfigURL:     url,
-				PersonalAccessToken: token,
-			})
+			c, err := newScalesetClient(url, auth)
 			if err != nil {
 				return fmt.Errorf("runner %s: create scaleset client: %w", name, err)
 			}
 			clients[key] = c
-			logger.Info("Created scaleset client", slog.String("url", url))
+			logger.Info("Created scaleset client", slog.String("url", url), slog.String("auth", auth.Kind()))
 		}
 
 		resolved = append(resolved, resolvedRunner{
@@ -180,6 +180,19 @@ func run(ctx context.Context) error {
 
 	logger.Info("Shut down cleanly")
 	return nil
+}
+
+func newScalesetClient(url string, auth outrunner.Auth) (*scaleset.Client, error) {
+	if auth.App != nil {
+		return scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
+			GitHubConfigURL: url,
+			GitHubAppAuth:   *auth.App,
+		})
+	}
+	return scaleset.NewClientWithPersonalAccessToken(scaleset.NewClientWithPersonalAccessTokenConfig{
+		GitHubConfigURL:     url,
+		PersonalAccessToken: auth.Token,
+	})
 }
 
 func runWorker(ctx context.Context, logger, listenerLogger *slog.Logger, client *scaleset.Client, name string, runner *outrunner.RunnerConfig, maxRunners int) error {

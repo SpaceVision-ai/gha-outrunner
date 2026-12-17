@@ -2,14 +2,22 @@
 
 ## Authentication
 
-### GitHub PAT
+### GitHub credentials
 
-outrunner requires a fine-grained Personal Access Token with **Administration read/write** permission. This token is used to:
+outrunner authenticates with either a Personal Access Token or a GitHub App installation. The permissions depend on where the scale set is registered:
+
+| Credential | Repository URL | Organization URL |
+|---|---|---|
+| Fine-grained PAT | Administration: read and write | Self-hosted runners: read and write, Administration: read |
+| Classic PAT | `repo` | `admin:org` |
+| GitHub App | Administration: read and write | Self-hosted runners: read and write |
+
+The credential is used to:
 
 1. Register scale sets and manage runners on the repository or organization.
 2. Generate JIT runner configuration tokens for each job.
 
-The PAT is read at startup and held in process memory. It is never passed to containers or injected into VMs. outrunner supports multiple token sources, including systemd-creds (encrypted at rest) to avoid storing the token in plaintext on disk. Protect the PAT as you would any credential with write access to your repository settings.
+The PAT or App private key is read at startup and held in process memory. It is never passed to containers or injected into VMs. A GitHub App exchanges its key for installation tokens that expire after an hour, so a leaked installation token is short-lived and there is no PAT expiry to track. outrunner supports multiple token sources, including systemd-creds (encrypted at rest) to avoid storing the token in plaintext on disk. Protect the PAT as you would any credential with write access to your repository settings.
 
 ### JIT Configuration Tokens
 
@@ -84,8 +92,8 @@ The scale set registration also persists on GitHub's side. outrunner reuses it o
 
 ## Recommendations
 
-1. **Use a dedicated PAT** with minimal scope: one repository, Administration read/write only.
+1. **Prefer a GitHub App** over a PAT: it is not tied to a person and needs no manual rotation. If you use a PAT, make it dedicated and minimal, with only the permissions in the table above.
 2. **Run outrunner as a dedicated system user**, not root. Add this user to the `docker` group (for Docker socket access) or `libvirt` group (for libvirtd socket access) as needed.
 3. **Prefer VM backends for higher isolation needs** (public repos, third-party PRs). Docker isolation is sufficient for trusted internal workloads.
-4. **Rotate the PAT periodically** and store it in a secrets manager. outrunner reads it once at startup, so rotation requires a restart.
+4. **Rotate the PAT periodically** and store it in a secrets manager. outrunner reads it once at startup, so rotation requires a restart. A GitHub App's private key only needs rotating if it is exposed, and that also requires a restart.
 5. **Don't bake secrets into runner images.** Use GitHub Actions secrets, OIDC, or environment-specific credential providers instead.

@@ -17,7 +17,11 @@ Go to [github.com/settings/tokens?type=beta](https://github.com/settings/tokens?
 - **Token name:** outrunner
 - **Resource owner:** Your user or organization
 - **Repository access:** Select the repository you want to use
-- **Permissions:** Administration -> Read and write
+- **Permissions:**
+  - Repository URL (`https://github.com/org/repo`): Repository permissions -> Administration -> Read and write
+  - Organization URL (`https://github.com/org`): Organization permissions -> Self-hosted runners -> Read and write, plus Administration -> Read
+
+A classic token needs the `repo` scope for a repository URL or `admin:org` for an organization URL. PATs expire; to avoid rotating one by hand, authenticate with a GitHub App instead (see [`github_app`](../reference/configuration.md#github_app)).
 
 ## 3. Write a config file
 

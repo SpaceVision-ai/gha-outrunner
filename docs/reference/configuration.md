@@ -7,11 +7,16 @@ outrunner uses a YAML configuration file. Default location: `/etc/outrunner/conf
 ```yaml
 url: <string>                        # Global repository or org URL.
 token_file: <string>                 # Global path to a file containing the GitHub token.
+github_app:                          # Alternative to token_file: authenticate as a GitHub App.
+  client_id: <string>                # App client ID (the numeric App ID also works).
+  installation_id: <int>             # Installation ID of the App on the org or repo.
+  private_key_file: <string>         # Path to the App's private key (PEM).
 
 runners:
   <scale-set-name>:                  # The key becomes the GitHub scale set name.
     url: <string>                    # Optional per-runner URL override.
     token_file: <string>             # Optional per-runner token file override.
+    github_app: {...}                # Optional per-runner GitHub App override (same fields as above).
     labels: [<string>, ...]          # Labels registered on this scale set.
     max_runners: <int>               # Optional. Defaults to --max-runners flag.
     docker:                          # Use Docker backend.
@@ -60,14 +65,37 @@ Global path to a file containing the GitHub PAT. The file should contain just th
 token_file: /etc/outrunner/token
 ```
 
-Token resolution precedence:
-1. Per-runner `token_file` (if set on the runner)
-2. `--token` CLI flag
-3. `GITHUB_TOKEN` environment variable
-4. `$CREDENTIALS_DIRECTORY/github-token` (systemd-creds)
-5. Global `token_file` from config
+Credential resolution precedence:
+1. Per-runner `github_app` (if set on the runner)
+2. Per-runner `token_file` (if set on the runner)
+3. `--token` CLI flag
+4. `GITHUB_TOKEN` environment variable
+5. `$CREDENTIALS_DIRECTORY/github-token` (systemd-creds)
+6. Global `github_app` from config
+7. Global `token_file` from config
+
+The startup log line `Created scaleset client` shows which one was used (`auth=github-app` or `auth=pat`).
 
 See the [Linux setup guides](../setup/linux-deb.md) for details on each method.
+
+### `github_app`
+
+Authenticate as a GitHub App installation instead of with a PAT. The App mints short-lived installation tokens on demand, so there is no long-lived credential that expires and needs rotating, and the runner keeps working when the person who set it up leaves. Mutually exclusive with `token_file`.
+
+```yaml
+github_app:
+  client_id: Iv23liABCDEF123456
+  installation_id: 12345678
+  private_key_file: /etc/outrunner/github-app.pem
+```
+
+To set it up:
+1. Create a GitHub App owned by the organization (or the repository owner). It needs no webhook.
+2. Permissions: for an organization URL, Organization permissions -> Self-hosted runners -> Read and write. For a repository URL, Repository permissions -> Administration -> Read and write.
+3. Install the App on the organization (or repository). The installation ID is the number at the end of the installation's settings URL.
+4. Generate a private key, save it as `private_key_file`, and restrict it like a token file (`chmod 600`, owned by the outrunner user).
+
+The private key is read at startup. Never commit it.
 
 ## Runner Fields
 
@@ -91,6 +119,10 @@ runners:
 ### `runners.<name>.token_file`
 
 **Optional.** Per-runner token file override. When set, this runner authenticates with the token from this file instead of the global token resolution chain. Useful when different repositories require different PATs.
+
+### `runners.<name>.github_app`
+
+**Optional.** Per-runner GitHub App override, with the same fields as the global [`github_app`](#github_app). When set, this runner authenticates as that App instead of the global credential. Mutually exclusive with the runner's `token_file`.
 
 ### `runners.<name>.labels`
 

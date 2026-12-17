@@ -2,6 +2,11 @@
 # Build the runner image: docker build -t outrunner-runner runner/
 url: https://github.com/your-org/your-repo
 # token_file: /etc/outrunner/token
+# Or authenticate as a GitHub App instead of a PAT:
+# github_app:
+#   client_id: Iv23liABCDEF123456
+#   installation_id: 12345678
+#   private_key_file: /etc/outrunner/github-app.pem
 
 runners:
   linux:

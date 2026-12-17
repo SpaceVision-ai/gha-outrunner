@@ -20,10 +20,18 @@ url: https://github.com/your-org/your-repo
 #   sudo chmod 600 /etc/outrunner/token && sudo chown outrunner:outrunner /etc/outrunner/token
 token_file: /etc/outrunner/token
 
+# Alternatively, authenticate as a GitHub App (no expiring PAT to rotate).
+# Remove token_file above if you use this. See docs/reference/configuration.md.
+# github_app:
+#   client_id: Iv23liABCDEF123456
+#   installation_id: 12345678
+#   private_key_file: /etc/outrunner/github-app.pem
+
 # Uncomment and adjust the runners section below.
 # Each entry creates a scale set that GitHub routes jobs to based on labels.
-# Runners inherit the global url and token_file above. To target a different
-# repository, set url (and optionally token_file) on the runner directly.
+# Runners inherit the global url and token_file (or github_app) above. To target
+# a different repository, set url (and optionally token_file or github_app) on
+# the runner directly.
 # runners:
 #   linux:
 #     labels: [self-hosted, linux]
